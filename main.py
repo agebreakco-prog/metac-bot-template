@@ -52,7 +52,9 @@ dotenv.load_dotenv()
 logger = logging.getLogger(__name__)
 
 
-GITHUB_MODELS_BASE = "https://models.github.ai/inference"
+# GitHub Models was retired on 2026-07-30; use the keyless Pollinations
+# OpenAI-compatible endpoint instead (anonymous tier, no API key needed).
+FREE_LLM_BASE = "https://text.pollinations.ai/openai"
 
 _STOPWORDS = set(
     "will the a an of in on at to by for be is are was were before after than "
@@ -63,11 +65,11 @@ _STOPWORDS = set(
 
 
 def github_llm(model: str, **kwargs) -> GeneralLlm:
-    """Free LLM via GitHub Models, authenticated with the Actions GITHUB_TOKEN."""
+    """Free keyless LLM (Pollinations, OpenAI-compatible). `model` is ignored."""
     return GeneralLlm(
-        model=f"openai/{model}",
-        api_base=GITHUB_MODELS_BASE,
-        api_key=os.getenv("GITHUB_TOKEN"),
+        model="openai/openai",
+        api_base=FREE_LLM_BASE,
+        api_key="anonymous",
         **kwargs,
     )
 
@@ -789,14 +791,14 @@ if __name__ == "__main__":
         # to ~50 gpt-4.1 / ~150 gpt-4.1-mini requests per day) + free news RSS.
         llms={
             "default": github_llm(
-                "openai/gpt-4.1", temperature=0.3, timeout=120, allowed_tries=3
+                "openai/gpt-4.1", temperature=0.3, timeout=120, allowed_tries=5
             ),
             "summarizer": github_llm(
-                "openai/gpt-4.1-mini", temperature=0.3, timeout=60, allowed_tries=3
+                "openai/gpt-4.1-mini", temperature=0.3, timeout=60, allowed_tries=5
             ),
             "researcher": "gnews-rss",
             "parser": github_llm(
-                "openai/gpt-4.1-mini", temperature=0.0, timeout=60, allowed_tries=3
+                "openai/gpt-4.1-mini", temperature=0.0, timeout=60, allowed_tries=5
             ),
         },
     )
