@@ -133,6 +133,23 @@ def google_news_research(question_text: str, max_items: int = 12) -> str:
     return "No recent news found."
 
 
+MAX_QUESTIONS_PER_RUN = int(os.getenv("MAX_QUESTIONS_PER_RUN", "3"))
+
+
+def _percentiles_from_text(text: str) -> list[Percentile]:
+    """Last stated value per 'Percentile NN: value' line, kept only if increasing."""
+    found: dict[int, float] = {}
+    for p, v in re.findall(
+        r"Percentile\s*(\d{1,2})\s*:\s*\**\s*\$?\s*(-?[0-9][0-9,]*(?:\.[0-9]+)?)", text
+    ):
+        found[int(p)] = float(v.replace(",", ""))
+    out: list[Percentile] = []
+    for p in sorted(found):
+        if 0 < p < 100 and (not out or found[p] > out[-1].value):
+            out.append(Percentile(percentile=p / 100, value=found[p]))
+    return out
+
+
 class FallTemplateBot2026(ForecastBot):
     """
     This is the template bot for the Fall 2026 FutureEval Bot Tournament.
@@ -215,6 +232,20 @@ class FallTemplateBot2026(ForecastBot):
     _structure_output_validation_samples = 2
 
     ##################################### RESEARCH #####################################
+
+    _run_budget: int | None = None  # set in tournament mode to cap questions/run
+
+    async def forecast_questions(self, questions, return_exceptions=False):
+        if self._run_budget is not None:
+            if self.skip_previously_forecasted_questions:
+                questions = [q for q in questions if not q.already_forecasted]
+            if len(questions) > self._run_budget:
+                logger.info(
+                    f"Capping run to {self._run_budget} of {len(questions)} new questions"
+                )
+                questions = questions[: self._run_budget]
+            self._run_budget -= len(questions)
+        return await super().forecast_questions(questions, return_exceptions)
 
     async def run_research(self, question: MetaculusQuestion) -> str:
         async with self._concurrency_limiter:
@@ -520,14 +551,24 @@ class FallTemplateBot2026(ForecastBot):
             - Turn any values that are in scientific notation into regular numbers.
             """
         )
-        percentile_list: list[Percentile] = await structure_output(
-            reasoning,
-            list[Percentile],
-            model=self.get_llm("parser", "llm"),
-            additional_instructions=parsing_instructions,
-            num_validation_samples=self._structure_output_validation_samples,
-        )
-        prediction = NumericDistribution.from_question(percentile_list, question)
+        try:
+            percentile_list: list[Percentile] = await structure_output(
+                reasoning,
+                list[Percentile],
+                model=self.get_llm("parser", "llm"),
+                additional_instructions=parsing_instructions,
+                num_validation_samples=self._structure_output_validation_samples,
+            )
+            prediction = NumericDistribution.from_question(percentile_list, question)
+        except Exception as e:
+            # Free parser model sometimes fails; read "Percentile NN: value" lines.
+            percentile_list = _percentiles_from_text(reasoning)
+            if len(percentile_list) < 2:
+                raise
+            logger.warning(
+                f"Numeric parser failed ({e}); using {len(percentile_list)} percentiles from reasoning"
+            )
+            prediction = NumericDistribution.from_question(percentile_list, question)
         logger.info(
             f"Forecasted URL {question.page_url} with prediction: {prediction.declared_percentiles}."
         )
@@ -850,6 +891,7 @@ if __name__ == "__main__":
     # summary printers below.
     client = MetaculusClient()
     if run_mode == "tournament":
+        template_bot._run_budget = MAX_QUESTIONS_PER_RUN
         seasonal_tournament_reports = asyncio.run(
             template_bot.forecast_on_tournament(
                 client.CURRENT_AI_COMPETITION_ID, return_exceptions=True
@@ -883,7 +925,7 @@ if __name__ == "__main__":
             )
         )
 
-    template_bot.log_report_summary(forecast_reports)
+    template_bot.log_report_summary(forecast_reports, raise_errors=False)
     print_run_summary_banner(
         forecast_reports,
         will_publish=publish_to_metaculus,
