@@ -337,14 +337,23 @@ class FallTemplateBot2026(ForecastBot):
             {self._create_resolved_question_parsing_message()}
             """
         )
-        binary_prediction: BinaryPrediction = await structure_output(
-            reasoning,
-            BinaryPrediction,
-            model=self.get_llm("parser", "llm"),
-            num_validation_samples=self._structure_output_validation_samples,
-            additional_instructions=parsing_instructions,
-        )
-        decimal_pred = max(0.01, min(0.99, binary_prediction.prediction_in_decimal))
+        try:
+            binary_prediction: BinaryPrediction = await structure_output(
+                reasoning,
+                BinaryPrediction,
+                model=self.get_llm("parser", "llm"),
+                num_validation_samples=self._structure_output_validation_samples,
+                additional_instructions=parsing_instructions,
+            )
+            raw_pred = binary_prediction.prediction_in_decimal
+        except Exception as e:
+            # Free parser model sometimes returns non-JSON; read "Probability: NN%".
+            found = re.findall(r"Probability:\s*\**\s*([0-9]+(?:\.[0-9]+)?)\s*%", reasoning)
+            if not found:
+                raise
+            logger.warning(f"Parser failed ({e}); using regex fallback {found[-1]}%")
+            raw_pred = float(found[-1]) / 100
+        decimal_pred = max(0.01, min(0.99, raw_pred))
 
         logger.info(
             f"Forecasted URL {question.page_url} with prediction: {decimal_pred}."
