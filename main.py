@@ -1,6 +1,12 @@
 import argparse
 import asyncio
 import logging
+import os
+import re
+import urllib.parse
+import xml.etree.ElementTree as ET
+
+import requests
 from datetime import datetime, timezone
 from typing import Literal
 
@@ -44,6 +50,61 @@ from integrations.keenable_searcher import KeenableSearcher
 
 dotenv.load_dotenv()
 logger = logging.getLogger(__name__)
+
+
+GITHUB_MODELS_BASE = "https://models.github.ai/inference"
+
+_STOPWORDS = set(
+    "will the a an of in on at to by for be is are was were before after than "
+    "more less least most and or with from this that what which who whom whose "
+    "when where how does do did has have had its it any as between during "
+    "until 2026 2027 per".split()
+)
+
+
+def github_llm(model: str, **kwargs) -> GeneralLlm:
+    """Free LLM via GitHub Models, authenticated with the Actions GITHUB_TOKEN."""
+    return GeneralLlm(
+        model=f"openai/{model}",
+        api_base=GITHUB_MODELS_BASE,
+        api_key=os.getenv("GITHUB_TOKEN"),
+        **kwargs,
+    )
+
+
+def _news_query(text: str, max_words: int) -> str:
+    words = re.findall(r"[A-Za-z0-9$%.'-]+", text)
+    keep = [w for w in words if w.lower() not in _STOPWORDS and len(w) > 1]
+    return " ".join(keep[:max_words])
+
+
+def google_news_research(question_text: str, max_items: int = 12) -> str:
+    """Free news search: latest Google News RSS headlines for the question."""
+    for n_words in (8, 5, 3):
+        query = _news_query(question_text, n_words)
+        if not query:
+            continue
+        url = (
+            "https://news.google.com/rss/search?q="
+            + urllib.parse.quote(query + " when:30d")
+            + "&hl=en-US&gl=US&ceid=US:en"
+        )
+        try:
+            resp = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
+            root = ET.fromstring(resp.content)
+        except Exception as e:  # network or parse problem: forecast without news
+            logger.warning(f"News search failed for '{query}': {e}")
+            continue
+        items = root.findall(".//item")[:max_items]
+        if not items:
+            continue
+        lines = [f"Recent news headlines (Google News search: '{query}'):"]
+        for it in items:
+            title = (it.findtext("title") or "").strip()
+            date = (it.findtext("pubDate") or "").strip()
+            lines.append(f"- [{date}] {title}")
+        return "\n".join(lines)
+    return "No recent news found."
 
 
 class FallTemplateBot2026(ForecastBot):
@@ -157,6 +218,10 @@ class FallTemplateBot2026(ForecastBot):
                     use_advanced_filters=False,
                 )
                 research = await searcher.invoke(prompt)
+            elif researcher == "gnews-rss":
+                research = await asyncio.to_thread(
+                    google_news_research, question.question_text
+                )
             elif researcher == "keenable":
                 research = await KeenableSearcher().invoke(question.question_text)
             elif not researcher or researcher == "None" or researcher == "no_research":
@@ -703,7 +768,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
     run_mode: Literal["tournament", "metaculus_cup", "test_questions"] = args.mode
 
-    check_environment(strict=True)
+    check_environment(strict=False)
+    if not os.getenv("METACULUS_TOKEN") or not os.getenv("GITHUB_TOKEN"):
+        raise SystemExit("METACULUS_TOKEN and GITHUB_TOKEN must be set")
     publish_to_metaculus = True
     print_startup_banner(run_mode, will_publish=publish_to_metaculus)
 
@@ -712,23 +779,26 @@ if __name__ == "__main__":
     # uncomment and edit to pin specific models.
     template_bot = FallTemplateBot2026(
         research_reports_per_question=1,
-        predictions_per_research_report=5,
+        predictions_per_research_report=1,
         use_research_summary_to_forecast=False,
         publish_reports_to_metaculus=publish_to_metaculus,
         folder_to_save_reports_to=None,
         skip_previously_forecasted_questions=True,
         extra_metadata_in_explanation=True,
-        # llms={
-        #     "default": GeneralLlm(
-        #         model="openrouter/openai/gpt-4o",
-        #         temperature=0.3,
-        #         timeout=40,
-        #         allowed_tries=2,
-        #     ),
-        #     "summarizer": "openai/gpt-4o-mini",
-        #     "researcher": "asknews/news-summaries",
-        #     "parser": "openai/gpt-4o-mini",
-        # },
+        # Free models via GitHub Models (GITHUB_TOKEN in Actions, rate-limited
+        # to ~50 gpt-4.1 / ~150 gpt-4.1-mini requests per day) + free news RSS.
+        llms={
+            "default": github_llm(
+                "openai/gpt-4.1", temperature=0.3, timeout=120, allowed_tries=3
+            ),
+            "summarizer": github_llm(
+                "openai/gpt-4.1-mini", temperature=0.3, timeout=60, allowed_tries=3
+            ),
+            "researcher": "gnews-rss",
+            "parser": github_llm(
+                "openai/gpt-4.1-mini", temperature=0.0, timeout=60, allowed_tries=3
+            ),
+        },
     )
 
     # Per-mode tournament URL shown in the summary banner footer. These
