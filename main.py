@@ -64,9 +64,33 @@ _STOPWORDS = set(
 )
 
 
+_FREE_LLM_STATE = {"lock": None, "loop": None, "last": 0.0}
+FREE_LLM_MIN_INTERVAL = 48.0  # anonymous tier: 1 reply / 45 s per IP
+
+
+class PacedFreeLlm(GeneralLlm):
+    """Serializes all calls and spaces them out to respect the free-tier limit."""
+
+    async def _call_litellm(self, prompt):
+        import time
+
+        loop = asyncio.get_running_loop()
+        if _FREE_LLM_STATE["loop"] is not loop:  # one lock per event loop
+            _FREE_LLM_STATE["loop"] = loop
+            _FREE_LLM_STATE["lock"] = asyncio.Lock()
+        async with _FREE_LLM_STATE["lock"]:
+            wait = _FREE_LLM_STATE["last"] + FREE_LLM_MIN_INTERVAL - time.monotonic()
+            if wait > 0:
+                await asyncio.sleep(wait)
+            try:
+                return await super()._call_litellm(prompt)
+            finally:
+                _FREE_LLM_STATE["last"] = time.monotonic()
+
+
 def github_llm(model: str, **kwargs) -> GeneralLlm:
     """Free keyless LLM (Pollinations, OpenAI-compatible). `model` is ignored."""
-    return GeneralLlm(
+    return PacedFreeLlm(
         model="openai/openai",
         api_base=FREE_LLM_BASE,
         api_key="anonymous",
