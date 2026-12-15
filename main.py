@@ -88,12 +88,52 @@ class PacedFreeLlm(GeneralLlm):
                 _FREE_LLM_STATE["last"] = time.monotonic()
 
 
+_PROXY_STATE = {"disabled": False, "ok": 0}
+_PROXY_MODELS = {"openai/gpt-4.1": "metaculus/gpt-4o", "openai/gpt-4.1-mini": "metaculus/gpt-4o-mini"}
+
+
+class FallbackLlm(GeneralLlm):
+    """Metaculus LLM proxy first (uses METACULUS_TOKEN), then keyless fallbacks."""
+
+    def __init__(self, *args, fallbacks=None, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._fallbacks = fallbacks or []
+
+    async def _call_litellm(self, prompt):
+        errors = []
+        if not _PROXY_STATE["disabled"]:
+            try:
+                result = await super()._call_litellm(prompt)
+                _PROXY_STATE["ok"] += 1
+                if _PROXY_STATE["ok"] == 1:
+                    logger.info(f"Metaculus proxy OK ({self.model})")
+                return result
+            except Exception as e:
+                errors.append(e)
+                msg = str(e).lower()
+                if any(k in msg for k in ("401", "403", "unauthor", "forbidden", "credit", "permission", "not allowed")):
+                    _PROXY_STATE["disabled"] = True
+                logger.warning(f"Metaculus proxy failed ({self.model}): {str(e)[:300]}")
+        for fb in self._fallbacks:
+            try:
+                return await fb._call_litellm(prompt)
+            except Exception as e:
+                errors.append(e)
+                logger.warning(f"Fallback {fb.model} failed: {str(e)[:200]}")
+        raise errors[-1]
+
+
 def github_llm(model: str, **kwargs) -> GeneralLlm:
-    """Free keyless LLM (Pollinations, OpenAI-compatible). `model` is ignored."""
-    return PacedFreeLlm(
+    """Ordered fallback: Metaculus proxy -> keyless Pollinations (paced)."""
+    pollinations = PacedFreeLlm(
         model="openai/openai",
         api_base=FREE_LLM_BASE,
         api_key="anonymous",
+        **kwargs,
+    )
+    return FallbackLlm(
+        model=_PROXY_MODELS.get(model, "metaculus/gpt-4o"),
+        fallbacks=[pollinations],
         **kwargs,
     )
 
